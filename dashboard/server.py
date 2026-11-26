@@ -11,12 +11,19 @@ Never exposes seeds, JWTs, or private key material.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,18 +35,22 @@ DIAGRAMS = ROOT / "diagrams" / "readme"
 STATE_DIR = Path(os.environ.get("URNETWORK_STATE_DIR") or (Path.home() / ".urnetwork"))
 PM2_NAME = os.environ.get("PM2_NAME", "sn25-miner")
 PM2_NAME_ALL = os.environ.get("PM2_NAME_ALL", "sn25-miner-all")
+PM2_NAME_PROXY = os.environ.get("PM2_NAME_PROXY", "sn25-proxy-socks")
 PROVIDER = os.environ.get("PROVIDER", "")
 
 
-def _run(cmd: list[str], timeout: float = 8.0) -> tuple[int, str, str]:
+def _run(cmd: list[str], timeout: float = 8.0, env: dict | None = None) -> tuple[int, str, str]:
     try:
+        merged = {**os.environ, "TERM": "dumb"}
+        if env:
+            merged.update(env)
         p = subprocess.run(
             cmd,
             cwd=str(ROOT),
             capture_output=True,
             text=True,
             timeout=timeout,
-            env={**os.environ, "TERM": "dumb"},
+            env=merged,
         )
         return p.returncode, p.stdout or "", p.stderr or ""
     except FileNotFoundError:
@@ -77,10 +88,11 @@ def read_json_file(path: Path):
         return None
 
 
-def provider_status_json(bin_path: str | None):
+def provider_status_json(bin_path: str | None, state_dir: Path | None = None):
     if not bin_path:
         return None, "provider binary not found"
-    code, out, err = _run([bin_path, "status", "--json"], timeout=10)
+    env = {"URNETWORK_STATE_DIR": str(state_dir)} if state_dir else None
+    code, out, err = _run([bin_path, "status", "--json"], timeout=10, env=env)
     if not out.strip():
         return None, err.strip() or f"status exit {code}"
     try:
@@ -89,12 +101,106 @@ def provider_status_json(bin_path: str | None):
         return None, "status --json was not valid JSON"
 
 
-def provider_doctor_text(bin_path: str | None) -> str:
+def provider_doctor_text(bin_path: str | None, state_dir: Path | None = None) -> str:
     if not bin_path:
         return "provider binary not found"
-    _, out, err = _run([bin_path, "doctor"], timeout=12)
+    env = {"URNETWORK_STATE_DIR": str(state_dir)} if state_dir else None
+    _, out, err = _run([bin_path, "doctor"], timeout=12, env=env)
     text = (out or err or "").strip()
     return text or "(no doctor output)"
+
+
+def operator_state_dirs() -> list[Path]:
+    """Per-operator state used by provide --all-operators."""
+    root = STATE_DIR / "operators"
+    if not root.is_dir():
+        return []
+    found = []
+    for child in sorted(root.iterdir()):
+        if child.is_dir() and ((child / "miner-status.json").is_file() or (child / "jwt").is_file()):
+            found.append(child)
+    return found
+
+
+def _all_operators_online(apps: list[dict]) -> bool:
+    return any(a.get("name") == PM2_NAME_ALL and a.get("status") == "online" for a in apps)
+
+
+def _combine_operator_status(rows: list[dict]) -> dict:
+    running = [row for row in rows if row.get("running") or row.get("state") == "running"]
+    chosen = running or rows
+    if len(rows) == 1:
+        return rows[0]
+    first = chosen[0]
+    members = sum(int(row.get("members") or 0) for row in chosen)
+    connected_members = sum(int(row.get("members_connected") or 0) for row in chosen)
+    uptimes = [int(row["uptime_s"]) for row in chosen if isinstance(row.get("uptime_s"), int)]
+    domains = [str(row.get("operator")) for row in chosen if row.get("operator")]
+    return {
+        "state": "running" if running else first.get("state") or "stopped",
+        "version": first.get("version"),
+        "network": first.get("network"),
+        "operator": ", ".join(domains),
+        "operators": len(rows),
+        "operators_running": len(running),
+        "signed_in": any(row.get("signed_in") for row in chosen),
+        "registered": any(row.get("registered") for row in chosen),
+        "client_id": first.get("client_id"),
+        "running": bool(running),
+        "pid": first.get("pid"),
+        "pids": [row.get("pid") for row in chosen if isinstance(row.get("pid"), int)],
+        "uptime_s": max(uptimes) if uptimes else None,
+        "connected": any(row.get("connected") for row in chosen),
+        "members": members,
+        "members_connected": connected_members,
+        "problems": [problem for row in rows for problem in (row.get("problems") or [])],
+        "state_dir": str(STATE_DIR / "operators"),
+    }
+
+
+def miner_status(bin_path: str | None, apps: list[dict]) -> tuple[dict | None, str | None, dict | None]:
+    """Status of the miner that is actually running.
+
+    provide --all-operators writes each operator under operators/<domain>.
+    provider status with no state dir reads the top of ~/.urnetwork, which
+    still describes the single miner after that process has stopped.
+    """
+    if _all_operators_online(apps):
+        rows = []
+        errors = []
+        local = None
+        for state_dir in operator_state_dirs():
+            status, err = provider_status_json(bin_path, state_dir)
+            if isinstance(status, dict):
+                status = dict(status)
+                status["operator"] = state_dir.name
+                rows.append(status)
+                if local is None and (status.get("running") or status.get("state") == "running"):
+                    local = read_json_file(state_dir / "miner-status.json")
+            elif err:
+                errors.append(f"{state_dir.name}: {err}")
+        if rows:
+            if local is None:
+                local = read_json_file(STATE_DIR / "operators" / rows[0]["operator"] / "miner-status.json")
+            return _combine_operator_status(rows), None, local
+        detail = "; ".join(errors)
+        message = f"{PM2_NAME_ALL} is online, but no operator miner is up"
+        if detail:
+            message = f"{message} ({detail})"
+        return None, message, None
+    status, err = provider_status_json(bin_path)
+    return status, err, read_json_file(STATE_DIR / "miner-status.json")
+
+
+def doctor_payload() -> str:
+    bin_path = find_provider()
+    if _all_operators_online(pm2_apps()):
+        parts = []
+        for state_dir in operator_state_dirs():
+            text = provider_doctor_text(bin_path, state_dir)
+            parts.append(f"operator {state_dir.name}\n{text}")
+        return "\n\n".join(parts) if parts else f"{PM2_NAME_ALL} is online, but no operator miner is up"
+    return provider_doctor_text(bin_path)
 
 
 def pm2_apps():
@@ -105,7 +211,7 @@ def pm2_apps():
         apps = json.loads(out)
     except json.JSONDecodeError:
         return []
-    wanted = {PM2_NAME, PM2_NAME_ALL}
+    wanted = {PM2_NAME, PM2_NAME_ALL, PM2_NAME_PROXY}
     rows = []
     for a in apps:
         name = a.get("name") or ""
@@ -508,6 +614,637 @@ def _record_wallet_status(coldkey: str, challenge: dict, accepted: dict | None) 
         conn.close()
 
 
+_traffic_lock = threading.Lock()
+_stats_lock = threading.Lock()
+_stats_cache: dict = {"at": 0.0, "key": "", "value": None}
+_FLOW_RE_SENT = re.compile(r"bytes_sent:(\d+)")
+_FLOW_RE_ACKED = re.compile(r"bytes_acked:(\d+)")
+_FLOW_RE_RECV = re.compile(r"bytes_received:(\d+)")
+
+
+def _traffic_db():
+    path = ROOT / ".secrets" / "wallet-status.sqlite"
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=5)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS miner_traffic_flow (
+            flow TEXT PRIMARY KEY,
+            sent INTEGER NOT NULL,
+            recv INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS miner_traffic_total (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            sent_bytes INTEGER NOT NULL,
+            recv_bytes INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO miner_traffic_total (id, sent_bytes, recv_bytes) VALUES (1, 0, 0)"
+    )
+    return conn
+
+
+def _tcp_flows(pid: int) -> dict[str, tuple[int, int]]:
+    """Bytes still reported on this miner's open TCP sockets. UDP has no byte counter here."""
+    code, out, _ = _run(["ss", "-tinp"], timeout=8)
+    if code != 0 or not out.strip():
+        return {}
+    token = f"pid={pid}"
+    flows: dict[str, tuple[int, int]] = {}
+    lines = out.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if token not in line:
+            index += 1
+            continue
+        detail = ""
+        if index + 1 < len(lines) and lines[index + 1][:1] in (" ", "\t"):
+            detail = lines[index + 1]
+            index += 2
+        else:
+            index += 1
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        sent_match = _FLOW_RE_SENT.search(detail)
+        acked_match = _FLOW_RE_ACKED.search(detail)
+        recv_match = _FLOW_RE_RECV.search(detail)
+        if sent_match:
+            sent = int(sent_match.group(1))
+        elif acked_match:
+            sent = int(acked_match.group(1))
+        else:
+            sent = 0
+        received = int(recv_match.group(1)) if recv_match else 0
+        flows[f"{parts[3]} {parts[4]}"] = (sent, received)
+    return flows
+
+
+def traffic_view(pid: int | None) -> dict:
+    """Three byte totals for this miner.
+
+    Current paid data is the TCP bytes the miner has sent: traffic it has
+    already carried. The epoch pays that later; this host has no settled
+    payout total. Current data is the bytes on TCP connections open right
+    now. Total data is every sent and received TCP byte counted here,
+    including connections that have since closed.
+    """
+    if not pid:
+        return {
+            "available": False,
+            "current_paid_bytes": None,
+            "current_bytes": None,
+            "total_bytes": None,
+            "open_flows": 0,
+        }
+    flows = _tcp_flows(pid)
+    current_sent = sum(sent for sent, _ in flows.values())
+    current_recv = sum(recv for _, recv in flows.values())
+    total_sent, total_recv = current_sent, current_recv
+    if flows:
+        try:
+            with _traffic_lock:
+                conn = _traffic_db()
+                try:
+                    stored = {
+                        row[0]: (row[1], row[2])
+                        for row in conn.execute("SELECT flow, sent, recv FROM miner_traffic_flow")
+                    }
+                    sent_add = 0
+                    recv_add = 0
+                    for key, (sent, recv) in flows.items():
+                        prev_sent, prev_recv = stored.get(key, (0, 0))
+                        sent_add += sent if sent < prev_sent else sent - prev_sent
+                        recv_add += recv if recv < prev_recv else recv - prev_recv
+                    conn.execute(
+                        "UPDATE miner_traffic_total SET sent_bytes = sent_bytes + ?, recv_bytes = recv_bytes + ? WHERE id = 1",
+                        (sent_add, recv_add),
+                    )
+                    conn.execute("DELETE FROM miner_traffic_flow")
+                    conn.executemany(
+                        "INSERT INTO miner_traffic_flow (flow, sent, recv) VALUES (?, ?, ?)",
+                        ((key, sent, recv) for key, (sent, recv) in flows.items()),
+                    )
+                    total_sent, total_recv = conn.execute(
+                        "SELECT sent_bytes, recv_bytes FROM miner_traffic_total WHERE id = 1"
+                    ).fetchone()
+                    conn.commit()
+                finally:
+                    conn.close()
+        except sqlite3.Error:
+            total_sent, total_recv = current_sent, current_recv
+    return {
+        "available": True,
+        "current_paid_bytes": total_sent,
+        "current_bytes": current_sent + current_recv,
+        "total_bytes": total_sent + total_recv,
+        "open_flows": len(flows),
+    }
+
+
+def _api_base() -> str:
+    path = STATE_DIR / "operators.yml"
+    if path.is_file():
+        try:
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if "api_url:" in line:
+                    value = line.split("api_url:", 1)[1].strip().strip("'\"")
+                    if value.startswith("https://"):
+                        return value.rstrip("/")
+        except OSError:
+            pass
+    return "https://api.bringyour.com"
+
+
+def _read_token(path: Path) -> str | None:
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(data, dict):
+            for key in ("jwt", "token", "access_token"):
+                value = data.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+        return None
+    return text or None
+
+
+def _jwt_client_id(token: str) -> str | None:
+    parts = token.split(".")
+    if len(parts) < 2:
+        return None
+    payload = parts[1]
+    payload += "=" * (-len(payload) % 4)
+    try:
+        data = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
+    except (ValueError, json.JSONDecodeError):
+        return None
+    client_id = data.get("client_id") if isinstance(data, dict) else None
+    return client_id if isinstance(client_id, str) and client_id else None
+
+
+def _bearer_tokens() -> list[str]:
+    """Provider credential first, then the network session. Contents stay on this host."""
+    found = []
+    for name in (".provider.jwt", "jwt"):
+        text = _read_token(STATE_DIR / name)
+        if text and text not in found:
+            found.append(text)
+    return found
+
+
+def _provider_credentials(state_dir: Path | None) -> tuple[dict[str, str], str | None]:
+    """Map each provider client id to its own jwt. The network jwt is the fallback."""
+    by_client: dict[str, str] = {}
+    network = None
+    if state_dir is None or not state_dir.is_dir():
+        return by_client, network
+    network = _read_token(state_dir / "jwt")
+    for path in sorted(state_dir.glob(".provider*.jwt")):
+        if ".registration" in path.name:
+            continue
+        token = _read_token(path)
+        client_id = _jwt_client_id(token) if token else None
+        if token and client_id:
+            by_client[client_id] = token
+    return by_client, network
+
+
+# Subtensor block time used to place a daily point inside the epoch window.
+# CAPTURETHEFLAG.md times an epoch end at 12 seconds a block.
+_BLOCK_SECONDS = 12
+_CHAIN_RPC = "https://lite.chain.opentensor.ai"
+_epoch_cache: dict = {"at": 0.0, "value": None}
+_head_cache: dict = {"at": 0.0, "block": None, "ts": None}
+
+
+def _public_json(path: str):
+    request = urllib.request.Request(
+        _api_base() + path,
+        method="GET",
+        headers={"Accept": "application/json"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=12) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("epoch answer is not an object")
+    return data
+
+
+def _chain_head() -> tuple[int, int]:
+    now = time.time()
+    if _head_cache["block"] is not None and now - _head_cache["at"] < 60:
+        return _head_cache["block"], _head_cache["ts"]
+
+    def rpc(method: str, params: list):
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+        request = urllib.request.Request(
+            _CHAIN_RPC,
+            data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=12) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        if payload.get("error") or "result" not in payload:
+            raise RuntimeError("chain head unavailable")
+        return payload["result"]
+
+    number = rpc("eth_blockNumber", [])
+    block = rpc("eth_getBlockByNumber", [number, False])
+    head = int(number, 16)
+    timestamp = int(block["timestamp"], 16)
+    _head_cache["at"] = now
+    _head_cache["block"] = head
+    _head_cache["ts"] = timestamp
+    return head, timestamp
+
+
+def _day_bounds(day: str) -> tuple[float, float] | None:
+    try:
+        start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return start.timestamp(), start.timestamp() + 86400
+
+
+def current_epoch(history: list) -> dict:
+    """The operator's current epoch and the daily points that fall inside it."""
+    now = time.time()
+    if _epoch_cache["value"] is not None and now - _epoch_cache["at"] < 60:
+        cached = dict(_epoch_cache["value"])
+        cached["points"] = _epoch_points(history, cached.get("window"))
+        _epoch_totals(cached)
+        return cached
+    try:
+        spec = _public_json("/sn/epoch")
+    except (OSError, ValueError, json.JSONDecodeError, KeyError):
+        return {"available": False, "error": "The operator epoch is unavailable."}
+    epoch = spec.get("epoch")
+    start = spec.get("start_block")
+    length = spec.get("t_epoch_blocks")
+    if not isinstance(epoch, int) or not isinstance(start, int) or not isinstance(length, int) or length <= 0:
+        return {"available": False, "error": "The operator epoch is unavailable."}
+    window = None
+    try:
+        head, head_ts = _chain_head()
+        start_ts = head_ts - (head - start) * _BLOCK_SECONDS
+        end_ts = start_ts + length * _BLOCK_SECONDS
+        elapsed = max(0, min(length, head - start))
+        window = {
+            "start": datetime.fromtimestamp(start_ts, timezone.utc).isoformat(),
+            "end": datetime.fromtimestamp(end_ts, timezone.utc).isoformat(),
+            "start_ts": start_ts,
+            "end_ts": end_ts,
+            "head_block": head,
+            "elapsed_blocks": elapsed,
+            "progress": round(elapsed / length, 4),
+        }
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        window = None
+    value = {
+        "available": True,
+        "epoch": epoch,
+        "start_block": start,
+        "t_epoch_blocks": length,
+        "commit_deadline_block": spec.get("commit_deadline_block"),
+        "finalize_block": spec.get("finalize_block"),
+        "netuid": spec.get("netuid"),
+        "window": window,
+        "error": None if window else "The chain head is unavailable, so the epoch days cannot be placed.",
+    }
+    _epoch_cache["at"] = now
+    _epoch_cache["value"] = value
+    out = dict(value)
+    out["points"] = _epoch_points(history, window)
+    _epoch_totals(out)
+    return out
+
+
+def _epoch_points(history: list, window: dict | None) -> list:
+    if not window:
+        return []
+    start_ts = window.get("start_ts")
+    end_ts = window.get("end_ts")
+    if not isinstance(start_ts, (int, float)) or not isinstance(end_ts, (int, float)):
+        return []
+    points = []
+    for row in history or []:
+        if not isinstance(row, dict):
+            continue
+        bounds = _day_bounds(str(row.get("day") or ""))
+        if bounds and bounds[1] > start_ts and bounds[0] < end_ts:
+            points.append(row)
+    return points
+
+
+def _epoch_totals(payload: dict) -> None:
+    points = payload.get("points") or []
+    payload["transfer_gib"] = round(sum(float(row.get("gib") or 0) for row in points), 6)
+    payload["contracts"] = sum(int(row.get("contracts") or 0) for row in points)
+    payload["clients"] = sum(int(row.get("clients") or 0) for row in points)
+    window = payload.get("window")
+    if isinstance(window, dict):
+        public = {key: value for key, value in window.items() if key not in ("start_ts", "end_ts")}
+        payload["window"] = public
+
+
+def _api_json(method: str, path: str, token: str, body: dict | None = None):
+    payload = None if body is None else json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(
+        _api_base() + path,
+        data=payload,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=12) as response:
+            return response.status, json.loads(response.read().decode("utf-8")), None
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")[:160]
+        except OSError:
+            raw = ""
+        if raw and "eyJ" not in raw:
+            detail = " ".join(raw.split())
+        return exc.code, None, detail or None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        reason = getattr(exc, "reason", None)
+        detail = type(reason).__name__ if reason is not None else type(exc).__name__
+        return 0, None, detail
+
+
+def _numeric_map(value) -> dict[str, float]:
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for key, item in value.items():
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            continue
+        out[str(key)] = float(item)
+    return out
+
+
+def _history_rows(body: dict | None) -> list[dict]:
+    transfer = _numeric_map((body or {}).get("transfer_data"))
+    contracts = _numeric_map((body or {}).get("contracts"))
+    clients = _numeric_map((body or {}).get("clients"))
+    payout = _numeric_map((body or {}).get("payout"))
+    days = sorted(set(transfer) | set(contracts) | set(clients) | set(payout), reverse=True)
+    return [
+        {
+            "day": day,
+            "gib": transfer.get(day, 0.0),
+            "contracts": int(contracts.get(day, 0)),
+            "clients": int(clients.get(day, 0)),
+            "payout_usdc": payout.get(day, 0.0),
+        }
+        for day in days
+        if transfer.get(day, 0) or contracts.get(day, 0) or clients.get(day, 0) or payout.get(day, 0)
+    ]
+
+
+def _client_history(client_id: str, token: str) -> tuple[dict | None, str | None]:
+    status, payload, detail = _api_json(
+        "POST",
+        "/stats/provider-last-90",
+        token,
+        {"client_id": client_id, "lookback": 90},
+    )
+    if status == 200 and isinstance(payload, dict) and "transfer_data" in payload:
+        return payload, None
+    status, payload, detail = _api_json(
+        "POST",
+        "/stats/provider-last-n",
+        token,
+        {"client_id": client_id, "last_n": 2160},
+    )
+    if status == 200 and isinstance(payload, dict) and "transfer_data" in payload:
+        return payload, None
+    return None, f"provider-last-90 {status}" + (f" {detail}" if detail else "")
+
+
+def _account_totals(tokens: list[str]) -> tuple[int | None, int | None]:
+    """One reading when every token reports the same account, else the sum of distinct clients."""
+    pairs: list[tuple[int, int]] = []
+    for token in tokens:
+        status, payload, _detail = _api_json("GET", "/transfer/stats", token)
+        if status != 200 or not isinstance(payload, dict):
+            continue
+        paid = payload.get("paid_bytes_provided")
+        unpaid = payload.get("unpaid_bytes_provided")
+        paid_n = int(paid) if isinstance(paid, (int, float)) and not isinstance(paid, bool) else 0
+        unpaid_n = int(unpaid) if isinstance(unpaid, (int, float)) and not isinstance(unpaid, bool) else 0
+        pairs.append((paid_n, unpaid_n))
+    if not pairs:
+        return None, None
+    if len(set(pairs)) == 1:
+        return pairs[0]
+    return sum(item[0] for item in pairs), sum(item[1] for item in pairs)
+
+
+def transfer_history(client_ids: list[str], state_dir: Path | None = None) -> dict:
+    """Daily transfer history for every live provider client. No credential is returned."""
+    empty = {
+        "stats_available": False,
+        "paid_bytes_provided": None,
+        "unpaid_bytes_provided": None,
+        "history": [],
+        "stats_error": None,
+    }
+    ids = []
+    for client_id in client_ids:
+        if isinstance(client_id, str) and client_id and client_id not in ids:
+            ids.append(client_id)
+    if not ids:
+        empty["stats_error"] = "no client id"
+        return empty
+    cache_key = ",".join(sorted(ids))
+    now = time.time()
+    with _stats_lock:
+        cached = _stats_cache.get("value")
+        if cached and _stats_cache.get("key") == cache_key and now - float(_stats_cache.get("at") or 0) < 60:
+            return cached
+    by_client, network = _provider_credentials(state_dir)
+    if not by_client and not network:
+        for token in _bearer_tokens():
+            client_id = _jwt_client_id(token)
+            if client_id:
+                by_client[client_id] = token
+            elif network is None:
+                network = token
+    if not by_client and not network:
+        empty["stats_error"] = "no provider session on this host"
+        return empty
+
+    def one(client_id: str) -> tuple[str, dict | None, str | None]:
+        # provider-last-90 is a network admin read. A provider client jwt is refused.
+        token = network or by_client.get(client_id)
+        if not token:
+            return client_id, None, "no jwt for client"
+        body, err = _client_history(client_id, token)
+        return client_id, body, err
+
+    failures = []
+    merged: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(ids))) as pool:
+        for client_id, body, err in pool.map(one, ids):
+            if err:
+                failures.append(f"{client_id[:8]} {err}")
+            for row in _history_rows(body):
+                slot = merged.setdefault(
+                    row["day"],
+                    {"day": row["day"], "gib": 0.0, "contracts": 0, "clients": 0, "payout_usdc": 0.0},
+                )
+                slot["gib"] += row["gib"]
+                slot["contracts"] += row["contracts"]
+                slot["clients"] += row["clients"]
+                slot["payout_usdc"] += row["payout_usdc"]
+    tokens = []
+    for client_id in ids:
+        token = by_client.get(client_id)
+        if token and token not in tokens:
+            tokens.append(token)
+    if network and network not in tokens:
+        tokens.append(network)
+    paid, unpaid = _account_totals(tokens)
+    history = [merged[day] for day in sorted(merged, reverse=True)]
+    if paid is None and unpaid is None and not history:
+        empty["stats_error"] = "; ".join(failures[:4]) or "operator stats refused"
+        return empty
+    result = {
+        "stats_available": True,
+        "paid_bytes_provided": paid,
+        "unpaid_bytes_provided": unpaid,
+        "history": history[:90],
+        "stats_error": None if history else ("; ".join(failures[:4]) or None),
+        "clients": len(ids),
+    }
+    with _stats_lock:
+        _stats_cache["at"] = now
+        _stats_cache["key"] = cache_key
+        _stats_cache["value"] = result
+    return result
+
+
+def exit_rows(local: dict | None) -> list[dict]:
+    members = (local or {}).get("members") if isinstance(local, dict) else None
+    if not isinstance(members, list):
+        return []
+    rows = []
+    for member in members:
+        if not isinstance(member, dict):
+            continue
+        client_id = member.get("client_id")
+        if not isinstance(client_id, str):
+            continue
+        rows.append(
+            {
+                "client_id": client_id,
+                "connected": bool(member.get("connected")),
+                "ready": bool(member.get("ready")),
+                "lifecycle": member.get("lifecycle") if isinstance(member.get("lifecycle"), str) else "",
+            }
+        )
+    return rows
+
+
+def _proxy_slot(local_port: int) -> str:
+    digest = hashlib.sha256(b"tcp\x00" + f"127.0.0.1:{local_port}".encode()).hexdigest()
+    return "proxy-sha256:" + digest
+
+
+def proxy_status(local: dict | None) -> list[dict]:
+    """One row per proxy. Host and port only; credentials stay in proxy.http."""
+    members = {}
+    raw_members = (local or {}).get("members") if isinstance(local, dict) else None
+    if isinstance(raw_members, list):
+        for member in raw_members:
+            if isinstance(member, dict) and isinstance(member.get("slot"), str):
+                members[member["slot"]] = member
+    probes = {}
+    probe_path = STATE_DIR / "proxy.probe.json"
+    try:
+        probe_data = json.loads(probe_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        probe_data = {}
+    for row in probe_data.get("proxies") or []:
+        if isinstance(row, dict) and isinstance(row.get("host"), str):
+            probes[(row["host"], int(row.get("port") or 0))] = row
+    listeners = []
+    map_path = STATE_DIR / "proxy.map"
+    try:
+        map_data = json.loads(map_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        map_data = {}
+    seen = set()
+    for row in map_data.get("listeners") or []:
+        if not isinstance(row, dict) or not isinstance(row.get("host"), str):
+            continue
+        host = row["host"]
+        port = int(row.get("port") or 0)
+        local_port = int(row.get("local") or 0)
+        seen.add((host, port))
+        listeners.append((host, port, local_port, probes.get((host, port))))
+    for key, row in sorted(probes.items()):
+        if key not in seen:
+            listeners.append((key[0], key[1], None, row))
+    result = []
+    for host, port, local_port, probe in listeners:
+        member = members.get(_proxy_slot(local_port)) if local_port else None
+        if not isinstance(member, dict):
+            member = {}
+        probe_ok = bool(probe.get("ok")) if isinstance(probe, dict) else None
+        detail = probe.get("detail") if isinstance(probe, dict) and isinstance(probe.get("detail"), str) else ""
+        result.append(
+            {
+                "host": host,
+                "port": port,
+                "local": local_port,
+                "probe": "ok" if probe_ok else ("down" if probe_ok is False else ""),
+                "detail": detail,
+                "client_id": member.get("client_id") if isinstance(member.get("client_id"), str) else "",
+                "connected": bool(member.get("connected")),
+                "ready": bool(member.get("ready")),
+                "lifecycle": member.get("lifecycle") if isinstance(member.get("lifecycle"), str) else "",
+                "used": local_port is not None,
+            }
+        )
+    return result
+
+
+def proxy_listeners() -> int:
+    path = STATE_DIR / "proxy"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0
+    servers = data.get("servers") if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        return 0
+    return sum(1 for address in servers if str(address).startswith("127.0.0.1:"))
+
+
 def secrets_presence():
     secrets = ROOT / ".secrets"
     return {
@@ -522,8 +1259,35 @@ def secrets_presence():
 
 def overview_payload():
     bin_path = find_provider()
-    status, status_err = provider_status_json(bin_path)
-    local = read_json_file(STATE_DIR / "miner-status.json")
+    apps = pm2_apps()
+    status, status_err, local = miner_status(bin_path, apps)
+    pid = None
+    if isinstance(status, dict) and isinstance(status.get("pid"), int):
+        pid = status["pid"]
+    elif isinstance(local, dict) and isinstance(local.get("pid"), int):
+        pid = local["pid"]
+    exits = exit_rows(local if isinstance(local, dict) else None)
+    client_ids = [row["client_id"] for row in exits]
+    if isinstance(status, dict) and isinstance(status.get("client_id"), str):
+        client_ids.append(status["client_id"])
+    state_dir = None
+    if isinstance(status, dict) and isinstance(status.get("state_dir"), str):
+        state_dir = Path(status["state_dir"])
+    traffic = traffic_view(pid)
+    remote = transfer_history(client_ids, state_dir)
+    traffic.update(remote)
+    paid = remote.get("paid_bytes_provided")
+    unpaid = remote.get("unpaid_bytes_provided")
+    if remote.get("stats_available") and ((paid or 0) or (unpaid or 0)):
+        if isinstance(paid, int):
+            traffic["current_paid_bytes"] = paid
+        if isinstance(unpaid, int):
+            traffic["current_bytes"] = unpaid
+        if isinstance(paid, int) and isinstance(unpaid, int):
+            traffic["total_bytes"] = paid + unpaid
+        traffic["source"] = "operator"
+    else:
+        traffic["source"] = "host"
     # strip nothing sensitive from local status — it has no secrets by design
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -533,9 +1297,15 @@ def overview_payload():
         "status": status,
         "status_error": status_err,
         "local_status": local,
-        "pm2": pm2_apps(),
+        "pm2": apps,
         "operators": operators_summary(),
         "secrets": secrets_presence(),
+        "traffic": traffic,
+        "epoch": current_epoch(traffic.get("history") or []),
+        "exits": exits,
+        "proxies": proxy_status(local if isinstance(local, dict) else None),
+        "extender": (status or {}).get("extender") if isinstance(status, dict) else None,
+        "proxy_listeners": proxy_listeners(),
         "wallet": wallet_challenge_view(),
         "how": how_it_works(),
         "project": project_map(),
@@ -568,7 +1338,7 @@ class Handler(SimpleHTTPRequestHandler):
         if path == "/api/overview":
             return self._json(overview_payload())
         if path == "/api/doctor":
-            return self._json({"text": provider_doctor_text(find_provider())})
+            return self._json({"text": doctor_payload()})
         if path in ("/app.js", "/styles.css"):
             target = STATIC / path.lstrip("/")
             kind = "text/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8"

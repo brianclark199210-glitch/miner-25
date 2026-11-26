@@ -60,27 +60,216 @@ async function fetchJson(url) {
 
 function renderHealth(data) {
   const st = data.status || {};
-  const state = st.state || (data.status_error ? "error" : "unknown");
+  const exits = Array.isArray(data.exits) ? data.exits : [];
+  const ready = exits.filter((row) => row.ready && row.connected).length;
+  const memberTotal = Number(st.members) || exits.length;
+  const memberUp = st.members_connected != null ? Number(st.members_connected) : ready;
+  let state = st.state || (data.status_error ? "error" : "unknown");
+  // One exit that never connects used to mark the whole miner "connecting".
+  if (state === "connecting" && memberUp > 0 && st.running !== false) {
+    state = "running";
+  }
   const kind = stateKind(state);
   document.getElementById("pulse").className = `pulse ${kind}`;
   document.getElementById("state-label").textContent = state.replaceAll("_", " ");
+  const operator = st.operator
+    ? (st.operators > 1 ? `${st.operators_running}/${st.operators} operators` : st.operator)
+    : "";
+  const exitNote = memberTotal && memberUp < memberTotal ? `${memberUp}/${memberTotal} exits connected` : "";
   document.getElementById("state-sub").textContent = data.status_error
     ? data.status_error
     : st.network
-      ? `network “${st.network}” · ${st.version || "unknown version"}`
+      ? `${operator ? operator + " · " : ""}network “${st.network}” · ${st.version || "unknown version"}${exitNote ? " · " + exitNote : ""}`
       : st.version || "waiting for status";
-
+  const extender = data.extender || {};
+  const extenderLabel = extender.bind && extender.bind !== "off"
+    ? `${extender.bind}${extender.activation ? " · " + extender.activation : ""}`
+    : "off";
   const stats = [
-    ["Connected", st.connected ? "yes" : st.running ? "no" : "—"],
+    ["Connected", memberTotal ? (memberUp === memberTotal ? "yes" : `${memberUp}/${memberTotal}`) : (st.connected ? "yes" : "—")],
     ["Uptime", fmtDuration(st.uptime_s)],
-    ["PID", st.pid ?? "—"],
-    ["Client", shortId(st.client_id)],
-    ["Members", st.members != null ? `${st.members_connected ?? 0}/${st.members}` : "—"],
+    ["Exits", exits.length ? `${ready}/${exits.length} ready` : (st.members != null ? `${st.members_connected ?? 0}/${st.members}` : "—")],
+    ["SOCKS", data.proxy_listeners ? String(data.proxy_listeners) : "—"],
+    ["Extender", extenderLabel],
     ["Signed in", st.signed_in ? "yes" : "no"],
   ];
   document.getElementById("stat-grid").innerHTML = stats
     .map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`)
     .join("");
+}
+
+function fmtBytes(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let size = n;
+  let unit = 0;
+  while (size >= 1000 && unit < units.length - 1) {
+    size /= 1000;
+    unit += 1;
+  }
+  const digits = unit === 0 ? 0 : size >= 100 ? 0 : size >= 10 ? 1 : 2;
+  return `${size.toFixed(digits)} ${units[unit]}`;
+}
+
+function fmtGib(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  if (n === 0) return "0 GiB";
+  if (n < 0.01) return `${n.toFixed(4)} GiB`;
+  if (n < 10) return `${n.toFixed(2)} GiB`;
+  return `${n.toFixed(1)} GiB`;
+}
+
+function renderTrafficHistory(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (!list.length) return `<p class="muted">No daily transfer history yet.</p>`;
+  const max = Math.max(...list.map((row) => Number(row.gib) || 0), 0);
+  const showPayout = list.some((row) => Number(row.payout_usdc) > 0);
+  const body = list.map((row) => {
+    const width = max > 0 ? Math.max(2, Math.round(((Number(row.gib) || 0) / max) * 100)) : 0;
+    return `<tr>
+      <td>${escapeHtml(row.day || "—")}</td>
+      <td>
+        <span class="gib">${escapeHtml(fmtGib(row.gib))}</span>
+        <span class="bar" style="width:${width}%"></span>
+      </td>
+      <td>${escapeHtml(row.contracts ?? 0)}</td>
+      <td>${escapeHtml(row.clients ?? 0)}</td>
+      ${showPayout ? `<td>${escapeHtml(Number(row.payout_usdc || 0).toFixed(4))}</td>` : ""}
+    </tr>`;
+  }).join("");
+  return `<table class="status-table">
+    <thead><tr><th>Day</th><th>Transfer</th><th>Contracts</th><th>Clients</th>${showPayout ? "<th>Payout USDC</th>" : ""}</tr></thead>
+    <tbody>${body}</tbody>
+  </table>`;
+}
+
+function fmtWhen(iso) {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short" });
+}
+
+function renderEpoch(epoch) {
+  const heading = document.getElementById("epoch-heading");
+  const note = document.getElementById("epoch-note");
+  const el = document.getElementById("epoch");
+  const points = document.getElementById("epoch-points");
+  if (!heading || !note || !el || !points) return;
+  const data = epoch || {};
+  if (!data.available) {
+    heading.textContent = "Current epoch";
+    note.textContent = data.error || "The operator epoch is unavailable.";
+    el.innerHTML = "";
+    points.innerHTML = "";
+    return;
+  }
+  heading.textContent = `Epoch ${data.epoch}`;
+  const window = data.window || null;
+  const rows = Array.isArray(data.points) ? data.points : [];
+  const progress = window ? `${Math.round(Number(window.progress || 0) * 1000) / 10}%` : "—";
+  note.textContent = window
+    ? `${fmtWhen(window.start)} through ${fmtWhen(window.end)}. Block ${Number(window.elapsed_blocks || 0).toLocaleString()} of ${Number(data.t_epoch_blocks || 0).toLocaleString()}. Client totals add each day’s own count.`
+    : (data.error || "The epoch window is unavailable.");
+  const gib = Number(data.transfer_gib || 0);
+  el.innerHTML = [
+    ["Epoch", String(data.epoch), `netuid ${data.netuid ?? "—"}`],
+    ["Progress", progress, window ? `head ${Number(window.head_block || 0).toLocaleString()}` : "chain head unavailable"],
+    ["Transfer", `${gib.toFixed(4)} GiB`, "sum of daily points"],
+    ["Contracts", Number(data.contracts || 0).toLocaleString(), `${rows.length} day${rows.length === 1 ? "" : "s"}`],
+    ["Clients", Number(data.clients || 0).toLocaleString(), "sum of daily clients"],
+  ].map(([label, value, detail]) => `<div>
+      <dt>${escapeHtml(label)}</dt>
+      <dd>${escapeHtml(value)}<span class="exact">${escapeHtml(detail)}</span></dd>
+    </div>`).join("");
+  points.innerHTML = rows.length ? renderTrafficHistory(rows) : `<p class="muted">No daily transfer points inside this epoch yet.</p>`;
+}
+
+function renderExits(data) {
+  const el = document.getElementById("exits");
+  const note = document.getElementById("exits-note");
+  if (!el || !note) return;
+  const rows = Array.isArray(data.proxies) && data.proxies.length ? data.proxies : (data.exits || []);
+  const used = rows.filter((row) => row.used !== false && row.local).length;
+  const ready = rows.filter((row) => row.connected && row.ready).length;
+  const unused = rows.filter((row) => row.used === false || !row.local).length;
+  note.textContent = rows.length
+    ? `${used} proxies are connected to the miner, ${ready} ready.${unused ? ` ${unused} are not in use.` : ""}`
+    : "No proxies are configured.";
+  if (!rows.length) {
+    el.innerHTML = `<p class="muted">No proxies in the live miner status.</p>`;
+    return;
+  }
+  const body = rows.map((row, index) => {
+    const up = row.connected && row.ready;
+    const miner = row.used === false || !row.local
+      ? badge("not used", "warn")
+      : (up ? badge("ready", "ok") : badge(row.lifecycle || "starting", "bad"));
+    const probe = row.probe === "ok"
+      ? badge("open", "ok")
+      : row.detail === "missing port"
+        ? badge("no port", "warn")
+        : row.probe === "down"
+          ? badge(row.detail || "down", "bad")
+          : "—";
+    const exit = row.host ? (row.port ? `${row.host}:${row.port}` : row.host) : (row.client_id || "—");
+    return `<tr>
+      <td>${index + 1}</td>
+      <td><code>${escapeHtml(exit)}</code></td>
+      <td>${row.local ? `127.0.0.1:${row.local}` : "—"}</td>
+      <td>${probe}</td>
+      <td>${miner}</td>
+      <td><code>${escapeHtml(row.client_id || "—")}</code></td>
+    </tr>`;
+  }).join("");
+  el.innerHTML = `<table class="status-table">
+    <thead><tr><th></th><th>Proxy</th><th>Local</th><th>Connect</th><th>Miner</th><th>Client</th></tr></thead>
+    <tbody>${body}</tbody>
+  </table>`;
+}
+
+function renderTraffic(traffic) {
+  const el = document.getElementById("traffic");
+  const note = document.getElementById("traffic-note");
+  const history = document.getElementById("traffic-history");
+  if (!el || !note || !history) return;
+  const data = traffic || {};
+  if (!data.available && !data.stats_available) {
+    note.textContent = "The miner process is not running, so there is no traffic to count.";
+    el.innerHTML = "";
+    history.innerHTML = "";
+    return;
+  }
+  const operator = data.source === "operator" && data.stats_available;
+  const historyReady = data.stats_available && Array.isArray(data.history);
+  note.textContent = operator
+    ? "From the operator. Current paid data is bytes already rewarded. Current data is bytes not monetized. Total data is both. The table is this provider’s daily transfer, newest first."
+    : historyReady
+      ? "The three totals are this host’s live TCP count. The table is the operator’s daily transfer history, newest first, for days that carried traffic."
+      : `Local TCP count only. ${data.stats_error || "Operator transfer history is unavailable."}`;
+  const cards = operator
+    ? [
+        ["Current paid data", data.paid_bytes_provided, "Rewarded bytes"],
+        ["Current data", data.unpaid_bytes_provided, "Not monetized"],
+        ["Total data", data.total_bytes, "Paid plus unpaid"],
+      ]
+    : [
+        ["Current paid data", data.current_paid_bytes, "Bytes already sent"],
+        ["Current data", data.current_bytes, `${data.open_flows ?? 0} open connections`],
+        ["Total data", data.total_bytes, "Sent and received"],
+      ];
+  el.innerHTML = cards
+    .map(([label, bytes, detail]) => `<div>
+      <dt>${escapeHtml(label)}</dt>
+      <dd>${escapeHtml(fmtBytes(bytes))}<span class="exact">${escapeHtml(Number(bytes || 0).toLocaleString())} bytes · ${escapeHtml(detail)}</span></dd>
+    </div>`)
+    .join("");
+  history.innerHTML = historyReady ? renderTrafficHistory(data.history) : "";
+  if (historyReady && !(data.history || []).length) {
+    history.innerHTML = `<p class="muted">No daily transfer yet.</p>`;
+  }
 }
 
 function renderFlow(how) {
@@ -434,6 +623,9 @@ async function refresh() {
   }
   if (clock) clock.textContent = new Date(data.generated_at).toLocaleString();
   renderStep("health", () => renderHealth(data));
+  renderStep("epoch", () => renderEpoch(data.epoch || {}));
+  renderStep("exits", () => renderExits(data));
+  renderStep("traffic", () => renderTraffic(data.traffic || {}));
   renderStep("flow", () => renderFlow(data.how || {}));
   renderStep("pm2", () => renderPm2(data.pm2 || []));
   renderStep("operators", () => renderOperators(data.operators || {}));

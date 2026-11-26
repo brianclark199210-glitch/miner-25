@@ -152,6 +152,58 @@ main {
   word-break: break-all;
 }
 
+.traffic-panel {
+  padding: 1.1rem 1.25rem;
+  border-radius: 1rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+.traffic-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+.traffic-grid div {
+  min-width: 0;
+  padding: 0.85rem 0.9rem;
+  border-radius: 0.85rem;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(197, 212, 200, 0.9);
+}
+.traffic-grid dt {
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.traffic-grid dd {
+  margin: 0.35rem 0 0;
+  font-size: clamp(1.25rem, 2.4vw, 1.7rem);
+  font-weight: 600;
+  line-height: 1.15;
+}
+.traffic-grid .exact {
+  display: block;
+  margin-top: 0.35rem;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: var(--muted);
+}
+#traffic-history { margin-top: 0.9rem; max-height: 22rem; }
+.gib { display: block; font-variant-numeric: tabular-nums; }
+.bar {
+  display: block;
+  height: 0.35rem;
+  margin-top: 0.28rem;
+  border-radius: 99px;
+  background: var(--accent);
+  max-width: 100%;
+}
+
 .split {
   display: grid;
   grid-template-columns: 1.3fr 1fr;
@@ -439,12 +491,12 @@ footer {
     justify-content: space-between;
   }
   .btn { min-height: 2.75rem; }
-  .hero-strip, article, .diagram-frame, .wallet-panel {
+  .hero-strip, article, .diagram-frame, .wallet-panel, .traffic-panel {
     padding: 0.9rem;
     border-radius: 0.85rem;
   }
   .pulse-wrap { align-items: flex-start; }
-  .stat-grid, .detail-grid { grid-template-columns: minmax(0, 1fr); }
+  .stat-grid, .detail-grid, .traffic-grid { grid-template-columns: minmax(0, 1fr); }
   .row {
     flex-direction: column;
     align-items: flex-start;

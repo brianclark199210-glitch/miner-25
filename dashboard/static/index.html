@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=5" />
+  <link rel="stylesheet" href="/styles.css?v=8" />
 </head>
 <body>
   <div class="grain" aria-hidden="true"></div>
@@ -36,6 +36,32 @@
         </div>
       </div>
       <dl class="stat-grid" id="stat-grid"></dl>
+    </section>
+
+    <section class="traffic-panel" aria-labelledby="epoch-heading">
+      <div class="section-head">
+        <h3 id="epoch-heading">Current epoch</h3>
+        <p class="muted" id="epoch-note">Daily points inside the operator’s current epoch.</p>
+      </div>
+      <dl class="traffic-grid" id="epoch"></dl>
+      <div class="status-wrap" id="epoch-points"></div>
+    </section>
+
+    <section class="traffic-panel" aria-labelledby="exits-heading">
+      <div class="section-head">
+        <h3 id="exits-heading">Proxies</h3>
+        <p class="muted" id="exits-note">One provider client per proxy.</p>
+      </div>
+      <div class="status-wrap" id="exits"></div>
+    </section>
+
+    <section class="traffic-panel" aria-labelledby="traffic-heading">
+      <div class="section-head">
+        <h3 id="traffic-heading">Traffic</h3>
+        <p class="muted" id="traffic-note">TCP bytes for this miner.</p>
+      </div>
+      <dl class="traffic-grid" id="traffic"></dl>
+      <div class="status-wrap" id="traffic-history"></div>
     </section>
 
     <section class="wallet-panel" aria-labelledby="wallet-heading">
@@ -91,6 +117,6 @@
   <footer>
     <p>Local-only dashboard · does not expose seeds or JWTs · <code>./run.sh dashboard</code></p>
   </footer>
-  <script src="/app.js?v=7"></script>
+  <script src="/app.js?v=16"></script>
 </body>
 </html>

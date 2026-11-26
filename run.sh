@@ -10,7 +10,7 @@
 #   ./run.sh restart         # pm2 restart
 #   ./run.sh logs            # pm2 logs, or journal if the installer owns it
 #   ./run.sh status|doctor   # health checks
-#   ./run.sh dashboard       # local miner / project dashboard (http)
+#   ./run.sh dashboard       # PM2: local miner / project dashboard (http)
 #   ./run.sh setup|operators|auth|wallet|claim …
 #   ./run.sh build
 #
@@ -22,6 +22,7 @@
 #   MAX_MEMORY  PORT  OPERATORS_URL  URNETWORK_STATE_DIR
 #   PM2_NAME          default: sn25-miner
 #   PM2_NAME_ALL      default: sn25-miner-all
+#   PM2_NAME_DASHBOARD default: sn25-dashboard
 #   SN25_TAKEOVER=1   stop installer/other owners before a fresh PM2 start
 #   DASHBOARD_HOST    default: 0.0.0.0 (reachable on this host's public IP)
 #   DASHBOARD_PORT    default: 8787
@@ -41,6 +42,7 @@ PORT="${PORT:-0}"
 OPERATORS_URL="${OPERATORS_URL:-}"
 PM2_NAME="${PM2_NAME:-sn25-miner}"
 PM2_NAME_ALL="${PM2_NAME_ALL:-sn25-miner-all}"
+PM2_NAME_DASHBOARD="${PM2_NAME_DASHBOARD:-sn25-dashboard}"
 SN25_TAKEOVER="${SN25_TAKEOVER:-1}"
 PM2_HOME_DIR="${PM2_HOME:-$HOME/.pm2}"
 DASHBOARD_HOST="${DASHBOARD_HOST:-0.0.0.0}"
@@ -258,6 +260,7 @@ cmd_stop() {
   stop_installer
   pm2_delete_quiet "$PM2_NAME"
   pm2_delete_quiet "$PM2_NAME_ALL"
+  pm2_delete_quiet "$PM2_NAME_DASHBOARD"
   pm2 save --force >/dev/null 2>&1 || true
   log "stopped"
 }
@@ -369,15 +372,19 @@ cmd_default() {
 
 cmd_restart() {
   require_pm2
-  if pm2_online "$PM2_NAME"; then
+  local restarted=0
+  if pm2_online "$PM2_NAME" || [[ -n "$(pm2_id "$PM2_NAME")" ]]; then
     pm2 restart "$PM2_NAME"
-  elif pm2_online "$PM2_NAME_ALL"; then
+    restarted=1
+  elif pm2_online "$PM2_NAME_ALL" || [[ -n "$(pm2_id "$PM2_NAME_ALL")" ]]; then
     pm2 restart "$PM2_NAME_ALL"
-  elif [[ -n "$(pm2_id "$PM2_NAME")" ]]; then
-    pm2 restart "$PM2_NAME"
-  elif [[ -n "$(pm2_id "$PM2_NAME_ALL")" ]]; then
-    pm2 restart "$PM2_NAME_ALL"
-  else
+    restarted=1
+  fi
+  if pm2_online "$PM2_NAME_DASHBOARD" || [[ -n "$(pm2_id "$PM2_NAME_DASHBOARD")" ]]; then
+    pm2 restart "$PM2_NAME_DASHBOARD"
+    restarted=1
+  fi
+  if [[ "$restarted" == 0 ]]; then
     log "no pm2 miner app — starting"
     cmd_start "$@"
     return 0
@@ -387,6 +394,12 @@ cmd_restart() {
 }
 
 cmd_logs() {
+  if [[ "${1:-}" == "dashboard" || "${1:-}" == "$PM2_NAME_DASHBOARD" ]]; then
+    shift
+    require_pm2
+    pm2 logs "$PM2_NAME_DASHBOARD" "$@"
+    return 0
+  fi
   if pm2_online "$PM2_NAME" || [[ -n "$(pm2_id "$PM2_NAME")" ]]; then
     require_pm2
     pm2 logs "$PM2_NAME" "$@"
@@ -470,6 +483,67 @@ cmd_wallet_set() {
   fi
 }
 
+# True when the PM2 dashboard app is already serving this host and port.
+dashboard_args_match() {
+  local host="$1" port="$2"
+  pm2 jlist 2>/dev/null | python3 -c '
+import json, sys
+name, host, port = sys.argv[1:]
+try:
+    apps = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(1)
+want = ["--host", host, "--port", str(port)]
+for app in apps:
+    if app.get("name") != name:
+        continue
+    args = ((app.get("pm2_env") or {}).get("args")) or []
+    if isinstance(args, str):
+        args = args.split()
+    raise SystemExit(0 if list(args) == want else 1)
+raise SystemExit(1)
+' "$PM2_NAME_DASHBOARD" "$host" "$port"
+}
+
+# The previous dashboard mode exec'd python in the foreground. Free that
+# process so the PM2 app can bind the same port. Never kill the PM2 child.
+stop_stray_dashboard() {
+  local pid
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] || continue
+    log "stopping non-pm2 dashboard pid=$pid"
+    kill "$pid" 2>/dev/null || true
+    sleep 0.2
+    kill -9 "$pid" 2>/dev/null || true
+  done < <(python3 - "$ROOT/dashboard/server.py" "$PM2_NAME_DASHBOARD" <<'PY'
+import json, os, subprocess, sys
+script, name = sys.argv[1], sys.argv[2]
+owned = set()
+try:
+    raw = subprocess.check_output(["pm2", "jlist"], text=True, stderr=subprocess.DEVNULL)
+    for app in json.loads(raw):
+        if app.get("name") == name:
+            pid = int(app.get("pid") or 0)
+            if pid > 0:
+                owned.add(pid)
+except Exception:
+    pass
+for ent in os.listdir("/proc"):
+    if not ent.isdigit():
+        continue
+    pid = int(ent)
+    if pid in owned or pid == os.getpid():
+        continue
+    try:
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        continue
+    if script in cmd and "python" in cmd:
+        print(pid)
+PY
+)
+}
+
 cmd_dashboard() {
   local host="$DASHBOARD_HOST" port="$DASHBOARD_PORT"
   while [[ $# -gt 0 ]]; do
@@ -482,19 +556,52 @@ cmd_dashboard() {
         cat <<EOF
 Usage: ./run.sh dashboard [--host HOST] [--port PORT]
 
-HTTP dashboard for miner health and how SN25 fits together.
+Start the HTTP dashboard under PM2 (name: ${PM2_NAME_DASHBOARD}).
+Safe to run twice: if that app is already online on the same host and port,
+this exits 0 and does not launch a second process.
 Default: http://${DASHBOARD_HOST}:${DASHBOARD_PORT}/
 0.0.0.0 listens on every interface, so the host's public IP works.
+Logs: ./run.sh logs dashboard
 EOF
         return 0
         ;;
       *) die "dashboard: unknown arg: $1" ;;
     esac
   done
+  [[ -n "$host" && -n "$port" ]] || die "dashboard host and port are required"
   [[ -f "$ROOT/dashboard/server.py" ]] || die "dashboard/server.py missing"
   command -v python3 >/dev/null 2>&1 || die "python3 not found"
+  require_pm2
+
+  if pm2_online "$PM2_NAME_DASHBOARD" && dashboard_args_match "$host" "$port"; then
+    log "dashboard already running — leaving it alone (double-start is a no-op)"
+    log "dashboard → http://${host}:${port}/"
+    pm2 describe "$PM2_NAME_DASHBOARD" | head -20 || true
+    return 0
+  fi
+
+  pm2_delete_quiet "$PM2_NAME_DASHBOARD"
+  stop_stray_dashboard
+
+  mkdir -p "$ROOT/logs"
+  log "pm2 start name=$PM2_NAME_DASHBOARD → python3 $ROOT/dashboard/server.py --host $host --port $port"
+  pm2 start "$ROOT/dashboard/server.py" \
+    --name "$PM2_NAME_DASHBOARD" \
+    --interpreter python3 \
+    --cwd "$ROOT" \
+    --kill-timeout 5000 \
+    --restart-delay 3000 \
+    --max-restarts 20 \
+    -- --host "$host" --port "$port"
+
+  pm2 save --force >/dev/null 2>&1 || true
+  sleep 1
+  if ! pm2_online "$PM2_NAME_DASHBOARD"; then
+    pm2 logs "$PM2_NAME_DASHBOARD" --lines 40 --nostream || true
+    die "dashboard failed to stay online under pm2"
+  fi
   log "dashboard → http://${host}:${port}/"
-  exec python3 "$ROOT/dashboard/server.py" --host "$host" --port "$port"
+  pm2 describe "$PM2_NAME_DASHBOARD" | head -20 || pm2 list
 }
 
 usage() {
@@ -508,9 +615,10 @@ Usage:
   ./run.sh stop            Stop PM2 apps + installer service
   ./run.sh restart         PM2 restart
   ./run.sh logs [--lines N] [--nostream]
+  ./run.sh logs dashboard  PM2 logs for the dashboard
   ./run.sh status          provider status
   ./run.sh doctor          provider doctor
-  ./run.sh dashboard       Local miner / project dashboard (http)
+  ./run.sh dashboard       PM2 start: local dashboard (http)
   ./run.sh setup|operators|auth|wallet|claim …
   ./run.sh wallet-set [ss58]
   ./run.sh build
@@ -520,7 +628,7 @@ Usage:
 Double-start: safe. If the miner is already online, start/all exit 0 and
 do not launch a second process (avoids "active owner").
 
-PM2 names: $PM2_NAME  /  $PM2_NAME_ALL
+PM2 names: $PM2_NAME  /  $PM2_NAME_ALL  /  $PM2_NAME_DASHBOARD
 Binary:    ${PROVIDER_BIN:-"(not found)"}
 Hotkey:    $HOTKEY_SEED_FILE
 State:     ${URNETWORK_STATE_DIR:-$HOME/.urnetwork}
