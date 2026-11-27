@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parent.parent
 STATIC = Path(__file__).resolve().parent / "static"
 DIAGRAMS = ROOT / "diagrams" / "readme"
 STATE_DIR = Path(os.environ.get("URNETWORK_STATE_DIR") or (Path.home() / ".urnetwork"))
+DIRECT_STATE_DIR = Path(os.environ.get("URNETWORK_DIRECT_STATE_DIR") or (Path.home() / ".urnetwork-direct"))
 PM2_NAME = os.environ.get("PM2_NAME", "sn25-miner")
 PM2_NAME_ALL = os.environ.get("PM2_NAME_ALL", "sn25-miner-all")
 PM2_NAME_PROXY = os.environ.get("PM2_NAME_PROXY", "sn25-proxy-socks")
@@ -1233,6 +1234,105 @@ def proxy_status(local: dict | None) -> list[dict]:
     return result
 
 
+def direct_miner_status() -> dict | None:
+    path = DIRECT_STATE_DIR / "miner-status.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _direct_process_alive(data: dict | None) -> bool:
+    pid = data.get("pid") if isinstance(data, dict) else None
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _direct_extender_observation() -> dict | None:
+    """Latest extender diagnostic of the direct process.
+
+    The status file omits the standing until the provider records one. The
+    process still logs listening and activation on its own output.
+    """
+    data = direct_miner_status()
+    if not _direct_process_alive(data):
+        return None
+    log = Path.home() / ".pm2" / "logs" / "sn25-miner-direct-out.log"
+    try:
+        size = log.stat().st_size
+        with log.open("rb") as handle:
+            handle.seek(max(0, size - 65536))
+            raw = handle.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    observed = None
+    for line in raw.splitlines():
+        if '"domain":"extender"' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        extender = event.get("extender") if isinstance(event, dict) else None
+        if isinstance(extender, dict):
+            observed = extender
+    if not isinstance(observed, dict) or not observed.get("listening"):
+        return None
+    activation = "activated" if observed.get("activated_v4") or observed.get("activated_v6") else "pending"
+    return {"bind": "listening", "activation": activation}
+
+
+def direct_extender(pool):
+    """The host process is the extender. The proxy pool's own role stays off."""
+    data = direct_miner_status()
+    extender = data.get("extender") if isinstance(data, dict) else None
+    if isinstance(extender, dict) and extender.get("bind") not in (None, "", "off"):
+        return extender
+    observed = _direct_extender_observation()
+    if observed:
+        return observed
+    return pool
+
+
+def direct_host_row() -> dict | None:
+    data = direct_miner_status()
+    if not isinstance(data, dict):
+        return None
+    member = {}
+    for row in data.get("members") or []:
+        if isinstance(row, dict) and row.get("slot") == "direct":
+            member = row
+            break
+    extender = data.get("extender") if isinstance(data.get("extender"), dict) else {}
+    if extender.get("bind") in (None, "", "off"):
+        observed = _direct_extender_observation()
+        if observed:
+            extender = observed
+    bind = extender.get("bind") if isinstance(extender.get("bind"), str) else ""
+    activation = extender.get("activation") if isinstance(extender.get("activation"), str) else ""
+    if not member and bind in ("", "off"):
+        return None
+    return {
+        "host": "this host",
+        "port": 443,
+        "local": None,
+        "direct": True,
+        "probe": "ok" if bind == "listening" else "",
+        "detail": " ".join(part for part in (bind, activation) if part),
+        "client_id": member.get("client_id") if isinstance(member.get("client_id"), str) else "",
+        "connected": bool(member.get("connected")),
+        "ready": bool(member.get("ready")),
+        "lifecycle": member.get("lifecycle") if isinstance(member.get("lifecycle"), str) else "",
+        "used": True,
+    }
+
+
 def proxy_listeners() -> int:
     path = STATE_DIR / "proxy"
     try:
@@ -1267,6 +1367,9 @@ def overview_payload():
     elif isinstance(local, dict) and isinstance(local.get("pid"), int):
         pid = local["pid"]
     exits = exit_rows(local if isinstance(local, dict) else None)
+    host = direct_host_row()
+    if host and host.get("client_id"):
+        exits = [host] + exits
     client_ids = [row["client_id"] for row in exits]
     if isinstance(status, dict) and isinstance(status.get("client_id"), str):
         client_ids.append(status["client_id"])
@@ -1303,8 +1406,8 @@ def overview_payload():
         "traffic": traffic,
         "epoch": current_epoch(traffic.get("history") or []),
         "exits": exits,
-        "proxies": proxy_status(local if isinstance(local, dict) else None),
-        "extender": (status or {}).get("extender") if isinstance(status, dict) else None,
+        "proxies": ([host] if host else []) + proxy_status(local if isinstance(local, dict) else None),
+        "extender": direct_extender((status or {}).get("extender") if isinstance(status, dict) else None),
         "proxy_listeners": proxy_listeners(),
         "wallet": wallet_challenge_view(),
         "how": how_it_works(),

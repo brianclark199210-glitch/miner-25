@@ -22,7 +22,9 @@
 #   MAX_MEMORY  PORT  OPERATORS_URL  URNETWORK_STATE_DIR
 #   PM2_NAME          default: sn25-miner
 #   PM2_NAME_ALL      default: sn25-miner-all
+#   PM2_NAME_DIRECT   default: sn25-miner-direct
 #   PM2_NAME_DASHBOARD default: sn25-dashboard
+#   DIRECT_STATE_DIR  default: ~/.urnetwork-direct
 #   SN25_TAKEOVER=1   stop installer/other owners before a fresh PM2 start
 #   DASHBOARD_HOST    default: 0.0.0.0 (reachable on this host's public IP)
 #   DASHBOARD_PORT    default: 8787
@@ -42,7 +44,9 @@ PORT="${PORT:-0}"
 OPERATORS_URL="${OPERATORS_URL:-}"
 PM2_NAME="${PM2_NAME:-sn25-miner}"
 PM2_NAME_ALL="${PM2_NAME_ALL:-sn25-miner-all}"
+PM2_NAME_DIRECT="${PM2_NAME_DIRECT:-sn25-miner-direct}"
 PM2_NAME_DASHBOARD="${PM2_NAME_DASHBOARD:-sn25-dashboard}"
+DIRECT_STATE_DIR="${DIRECT_STATE_DIR:-$HOME/.urnetwork-direct}"
 SN25_TAKEOVER="${SN25_TAKEOVER:-1}"
 PM2_HOME_DIR="${PM2_HOME:-$HOME/.pm2}"
 DASHBOARD_HOST="${DASHBOARD_HOST:-0.0.0.0}"
@@ -260,6 +264,7 @@ cmd_stop() {
   stop_installer
   pm2_delete_quiet "$PM2_NAME"
   pm2_delete_quiet "$PM2_NAME_ALL"
+  pm2_delete_quiet "$PM2_NAME_DIRECT"
   pm2_delete_quiet "$PM2_NAME_DASHBOARD"
   pm2 save --force >/dev/null 2>&1 || true
   log "stopped"
@@ -329,6 +334,59 @@ pm2_ensure() {
   provider status 2>/dev/null || true
 }
 
+# The proxy pool's extender hint has no direct path, because every slot is a
+# proxy. This process has no proxy file, so it is the host exit and the only
+# extender. It borrows the operator sign-in only until its own client exists,
+# then drops that copy so it never renews the pool's sign-in.
+ensure_direct_miner() {
+  require_pm2
+  require_provider
+  if pm2_online "$PM2_NAME_DIRECT"; then
+    log "direct extender already running"
+    return 0
+  fi
+  mkdir -p "$DIRECT_STATE_DIR"
+  chmod 700 "$DIRECT_STATE_DIR"
+  rm -f "$DIRECT_STATE_DIR/proxy"
+  if [[ ! -f "$DIRECT_STATE_DIR/.provider.jwt" && ! -f "$DIRECT_STATE_DIR/jwt" ]]; then
+    local src="" dir
+    while IFS= read -r dir; do
+      if [[ -n "$dir" && -f "$dir/jwt" ]]; then
+        src="$dir/jwt"
+        break
+      fi
+    done < <(live_operator_state_dirs)
+    if [[ -z "$src" ]]; then
+      local fallback="${URNETWORK_STATE_DIR:-$HOME/.urnetwork}/operators/bringyour.com/jwt"
+      [[ -f "$fallback" ]] && src="$fallback"
+    fi
+    [[ -n "$src" ]] || die "no operator sign-in to start the direct extender"
+    cp -a "$src" "$DIRECT_STATE_DIR/jwt"
+    chmod 600 "$DIRECT_STATE_DIR/jwt"
+  fi
+  log "pm2 start name=$PM2_NAME_DIRECT → direct host exit"
+  chmod 755 "$ROOT/scripts/sn25-direct-provide.sh"
+  DIRECT_STATE_DIR="$DIRECT_STATE_DIR" pm2 start "$ROOT/scripts/sn25-direct-provide.sh" \
+    --name "$PM2_NAME_DIRECT" \
+    --interpreter none \
+    --cwd "$ROOT" \
+    --kill-timeout 20000 \
+    --restart-delay 30000 \
+    --max-restarts 50 \
+    --exp-backoff-restart-delay 100
+  pm2 save --force >/dev/null 2>&1 || true
+  local i
+  for i in $(seq 1 90); do
+    if [[ -f "$DIRECT_STATE_DIR/.provider.jwt" ]]; then
+      rm -f "$DIRECT_STATE_DIR/jwt" "$DIRECT_STATE_DIR/jwt.lineage"
+      log "direct extender registered; its copy of the network sign-in was removed"
+      return 0
+    fi
+    sleep 2
+  done
+  log "direct extender has not registered yet"
+}
+
 cmd_start() {
   local -a flags=(provide)
   local f
@@ -354,6 +412,7 @@ cmd_all() {
   [[ -n "$OPERATORS_URL" ]] && flags+=(--operators-url="$OPERATORS_URL")
   flags+=("$@")
   pm2_ensure "$PM2_NAME_ALL" "${flags[@]}"
+  ensure_direct_miner
 }
 
 cmd_default() {
@@ -612,6 +671,7 @@ Usage:
   ./run.sh                 Ensure miner is up (idempotent)
   ./run.sh start [args]    PM2 start: provider provide
   ./run.sh all [args]      PM2 start: provide --all-operators --auto-register
+  ./run.sh direct          PM2 start: this host as the direct exit and extender
   ./run.sh stop            Stop PM2 apps + installer service
   ./run.sh restart         PM2 restart
   ./run.sh logs [--lines N] [--nostream]
@@ -628,7 +688,7 @@ Usage:
 Double-start: safe. If the miner is already online, start/all exit 0 and
 do not launch a second process (avoids "active owner").
 
-PM2 names: $PM2_NAME  /  $PM2_NAME_ALL  /  $PM2_NAME_DASHBOARD
+PM2 names: $PM2_NAME  /  $PM2_NAME_ALL  /  $PM2_NAME_DIRECT  /  $PM2_NAME_DASHBOARD
 Binary:    ${PROVIDER_BIN:-"(not found)"}
 Hotkey:    $HOTKEY_SEED_FILE
 State:     ${URNETWORK_STATE_DIR:-$HOME/.urnetwork}
@@ -645,6 +705,7 @@ main() {
     ""|up|ensure)          cmd_default "$@" ;;
     start|provide)         cmd_start "$@" ;;
     all|all-operators|operators-all) cmd_all "$@" ;;
+    direct|extender)       ensure_direct_miner ;;
     stop)                  cmd_stop ;;
     restart)               cmd_restart "$@" ;;
     logs|log)              cmd_logs "$@" ;;

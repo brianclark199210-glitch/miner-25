@@ -192,9 +192,9 @@ function renderExits(data) {
   const note = document.getElementById("exits-note");
   if (!el || !note) return;
   const rows = Array.isArray(data.proxies) && data.proxies.length ? data.proxies : (data.exits || []);
-  const used = rows.filter((row) => row.used !== false && row.local).length;
+  const used = rows.filter((row) => row.direct !== true && row.used !== false && row.local).length;
   const ready = rows.filter((row) => row.connected && row.ready).length;
-  const unused = rows.filter((row) => row.used === false || !row.local).length;
+  const unused = rows.filter((row) => row.direct !== true && (row.used === false || !row.local)).length;
   note.textContent = rows.length
     ? `${used} proxies are connected to the miner, ${ready} ready.${unused ? ` ${unused} are not in use.` : ""}`
     : "No proxies are configured.";
@@ -204,12 +204,15 @@ function renderExits(data) {
   }
   const body = rows.map((row, index) => {
     const up = row.connected && row.ready;
-    const miner = row.used === false || !row.local
+    const isHost = row.direct === true;
+    const miner = !isHost && (row.used === false || !row.local)
       ? badge("not used", "warn")
       : (up ? badge("ready", "ok") : badge(row.lifecycle || "starting", "bad"));
     const probe = row.probe === "ok"
       ? badge("open", "ok")
-      : row.detail === "missing port"
+      : isHost
+        ? badge(row.detail || "starting", "warn")
+        : row.detail === "missing port"
         ? badge("no port", "warn")
         : row.probe === "down"
           ? badge(row.detail || "down", "bad")
@@ -218,7 +221,7 @@ function renderExits(data) {
     return `<tr>
       <td>${index + 1}</td>
       <td><code>${escapeHtml(exit)}</code></td>
-      <td>${row.local ? `127.0.0.1:${row.local}` : "—"}</td>
+      <td>${isHost ? "this host" : (row.local ? `127.0.0.1:${row.local}` : "—")}</td>
       <td>${probe}</td>
       <td>${miner}</td>
       <td><code>${escapeHtml(row.client_id || "—")}</code></td>
